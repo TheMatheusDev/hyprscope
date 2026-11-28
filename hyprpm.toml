@@ -1,0 +1,9 @@
+[repository]
+name = "hyprscope"
+authors = ["ascendent"]
+
+[hyprscope]
+description = "Center-locked screen zoom with free pointer movement for Hyprland"
+authors = ["ascendent"]
+output = "hyprscope.so"
+build = ["make all"]
