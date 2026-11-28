@@ -8,7 +8,7 @@ else
 	EFFECTIVE_PKG_CONFIG_PATH := $(HYPRPM_PKG_DIR):$(PKG_CONFIG_PATH)
 endif
 
-CXXFLAGS := -shared -fPIC -O2 -std=c++23 -fno-gnu-unique -Wall -Wextra -Wno-unused-parameter \
+CXXFLAGS := -shared -fPIC -O2 -std=c++23 -fno-gnu-unique -fvisibility=hidden -Wall -Wextra -Wno-unused-parameter \
 	$(shell PKG_CONFIG_PATH="$(EFFECTIVE_PKG_CONFIG_PATH)" $(PKG_CONFIG) --cflags hyprland pixman-1 libdrm)
 
 TARGET := hyprscope.so
