@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
 #include <hyprland/src/config/values/types/BoolValue.hpp>
 #include <hyprland/src/config/values/types/FloatValue.hpp>
@@ -22,29 +24,47 @@ extern "C" {
 #include <lua.h>
 }
 
-inline HANDLE                              PHANDLE          = nullptr;
-inline CFunctionHook*                      g_pApplyZoomHook = nullptr;
+inline HANDLE                                PHANDLE          = nullptr;
+inline CFunctionHook*                        g_pApplyZoomHook = nullptr;
 
-inline SP<Config::Values::CFloatValue>     g_cfgMinZoom;
-inline SP<Config::Values::CFloatValue>     g_cfgMaxZoom;
-inline SP<Config::Values::CFloatValue>     g_cfgStep;
-inline SP<Config::Values::CFloatValue>     g_cfgDefaultToggle;
-inline SP<Config::Values::CIntValue>       g_cfgStepCooldownMs;
-inline SP<Config::Values::CBoolValue>      g_cfgAnimate;
+inline SP<Config::Values::CFloatValue>       g_cfgMinZoom;
+inline SP<Config::Values::CFloatValue>       g_cfgMaxZoom;
+inline SP<Config::Values::CFloatValue>       g_cfgStep;
+inline SP<Config::Values::CFloatValue>       g_cfgDefaultToggle;
+inline SP<Config::Values::CIntValue>         g_cfgStepCooldownMs;
+inline SP<Config::Values::CBoolValue>        g_cfgAnimate;
 
-inline std::unordered_set<MONITORID>       g_centerLockedMonitors;
-inline std::unordered_map<MONITORID, float> g_lastToggleZoom;
-inline bool                                g_centerLockEnabled = true;
+inline std::vector<MONITORID>                g_centerLockedMonitors;
+inline std::unordered_map<MONITORID, float>  g_lastToggleZoom;
+inline bool                                  g_centerLockEnabled = true;
 inline std::chrono::steady_clock::time_point g_lastStepTime{};
 
-constexpr float                            ZOOM_EPSILON            = 1.0001F;
-constexpr float                            TOGGLE_ACTIVE_THRESHOLD = 1.05F;
+constexpr float                              ZOOM_EPSILON            = 1.0001F;
+constexpr float                              TOGGLE_ACTIVE_THRESHOLD = 1.05F;
 
 using OrigApplyZoomTransformFn = void (*)(void*, Render::CRenderContext&, Hyprutils::Math::CBox&);
 
+static bool isCenterLocked(MONITORID id) {
+    return std::ranges::contains(g_centerLockedMonitors, id);
+}
+
+static void markCenterLocked(MONITORID id) {
+    if (!isCenterLocked(id))
+        g_centerLockedMonitors.push_back(id);
+}
+
+static void unmarkCenterLocked(MONITORID id) {
+    std::erase(g_centerLockedMonitors, id);
+}
+
 static void hkApplyZoomTransform(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Math::CBox& monbox) {
+    if (!g_centerLockEnabled || g_centerLockedMonitors.empty()) {
+        reinterpret_cast<OrigApplyZoomTransformFn>(g_pApplyZoomHook->m_original)(thisptr, ctx, monbox);
+        return;
+    }
+
     const auto m = ctx.m_data.pMonitor;
-    if (!g_centerLockEnabled || !m || m->m_zoomAnimProgress->value() != 1.0 || !g_centerLockedMonitors.contains(m->m_id)) {
+    if (!m || m->m_zoomAnimProgress->value() != 1.0 || !isCenterLocked(m->m_id)) {
         reinterpret_cast<OrigApplyZoomTransformFn>(g_pApplyZoomHook->m_original)(thisptr, ctx, monbox);
         return;
     }
@@ -52,7 +72,7 @@ static void hkApplyZoomTransform(void* thisptr, Render::CRenderContext& ctx, Hyp
     const float zoom = ctx.m_data.mouseZoomFactor;
     if (zoom <= ZOOM_EPSILON) {
         if (m->m_cursorZoom->goal() <= ZOOM_EPSILON)
-            g_centerLockedMonitors.erase(m->m_id);
+            unmarkCenterLocked(m->m_id);
         return;
     }
 
@@ -71,12 +91,12 @@ static void applyMonitorZoom(const PHLMONITOR& m, float target) {
 
     const bool animate = g_cfgAnimate->value();
     if (target > ZOOM_EPSILON) {
-        g_centerLockedMonitors.insert(m->m_id);
+        markCenterLocked(m->m_id);
         g_lastToggleZoom[m->m_id] = target;
     } else {
         target = 1.0F;
         if (!animate)
-            g_centerLockedMonitors.erase(m->m_id);
+            unmarkCenterLocked(m->m_id);
     }
 
     if (animate)
@@ -87,12 +107,14 @@ static void applyMonitorZoom(const PHLMONITOR& m, float target) {
 
 static void resetAllMonitors() {
     for (const auto& m : State::monitorState()->monitors()) {
-        if (m)
+        if (!m)
+            continue;
+        if (m->m_cursorZoom->goal() > ZOOM_EPSILON || m->m_cursorZoom->value() > ZOOM_EPSILON || isCenterLocked(m->m_id))
             applyMonitorZoom(m, 1.0F);
     }
 }
 
-static std::optional<float> parseOptionalPositiveFloat(const std::string& arg) {
+static std::optional<float> parseOptionalFloat(const std::string& arg) {
     if (arg.empty())
         return std::nullopt;
 
@@ -103,7 +125,7 @@ static std::optional<float> parseOptionalPositiveFloat(const std::string& arg) {
     return *parsed;
 }
 
-static SDispatchResult dispatchZoomStep(const std::string& arg, int direction) {
+static SDispatchResult zoomStep(std::optional<float> deltaOpt, int direction) {
     const auto cooldownMs = g_cfgStepCooldownMs->value();
     const auto now        = std::chrono::steady_clock::now();
     if (cooldownMs > 0 && (now - g_lastStepTime) < std::chrono::milliseconds(cooldownMs))
@@ -115,11 +137,10 @@ static SDispatchResult dispatchZoomStep(const std::string& arg, int direction) {
         return {.success = false, .error = "hyprscope: no monitor under pointer"};
 
     float delta = g_cfgStep->value();
-    if (!arg.empty()) {
-        const auto parsed = parseOptionalPositiveFloat(arg);
-        if (!parsed || *parsed <= 0.0F)
+    if (deltaOpt) {
+        if (*deltaOpt <= 0.0F || !std::isfinite(*deltaOpt))
             return {.success = false, .error = "hyprscope: invalid zoom delta"};
-        delta = *parsed;
+        delta = *deltaOpt;
     }
 
     const float next = m->m_cursorZoom->goal() + (direction * delta);
@@ -127,20 +148,19 @@ static SDispatchResult dispatchZoomStep(const std::string& arg, int direction) {
     return {};
 }
 
-static SDispatchResult dispatchZoomSet(const std::string& arg) {
-    const auto parsed = parseOptionalPositiveFloat(arg);
-    if (!parsed)
-        return {.success = false, .error = "hyprscope: set requires a numeric zoom factor"};
+static SDispatchResult zoomSet(float target) {
+    if (!std::isfinite(target))
+        return {.success = false, .error = "hyprscope: invalid zoom factor"};
 
     const auto m = getTargetMonitor();
     if (!m)
         return {.success = false, .error = "hyprscope: no monitor under pointer"};
 
-    applyMonitorZoom(m, *parsed);
+    applyMonitorZoom(m, target);
     return {};
 }
 
-static SDispatchResult dispatchZoomToggle(const std::string& arg) {
+static SDispatchResult zoomToggle(std::optional<float> targetOpt) {
     for (const auto& mon : State::monitorState()->monitors()) {
         if (mon && mon->m_cursorZoom->goal() > TOGGLE_ACTIVE_THRESHOLD) {
             resetAllMonitors();
@@ -153,17 +173,46 @@ static SDispatchResult dispatchZoomToggle(const std::string& arg) {
         return {.success = false, .error = "hyprscope: no monitor under pointer"};
 
     float target = g_cfgDefaultToggle->value();
-    if (!arg.empty()) {
-        const auto parsed = parseOptionalPositiveFloat(arg);
-        if (!parsed)
+    if (targetOpt) {
+        if (!std::isfinite(*targetOpt))
             return {.success = false, .error = "hyprscope: invalid toggle zoom factor"};
-        target = *parsed;
+        target = *targetOpt;
     } else if (const auto it = g_lastToggleZoom.find(m->m_id); it != g_lastToggleZoom.end() && it->second > ZOOM_EPSILON) {
         target = it->second;
     }
 
     applyMonitorZoom(m, target);
     return {};
+}
+
+static SDispatchResult dispatchZoomStep(const std::string& arg, int direction) {
+    if (arg.empty())
+        return zoomStep(std::nullopt, direction);
+
+    const auto parsed = parseOptionalFloat(arg);
+    if (!parsed)
+        return {.success = false, .error = "hyprscope: invalid zoom delta"};
+
+    return zoomStep(parsed, direction);
+}
+
+static SDispatchResult dispatchZoomSet(const std::string& arg) {
+    const auto parsed = parseOptionalFloat(arg);
+    if (!parsed)
+        return {.success = false, .error = "hyprscope: set requires a numeric zoom factor"};
+
+    return zoomSet(*parsed);
+}
+
+static SDispatchResult dispatchZoomToggle(const std::string& arg) {
+    if (arg.empty())
+        return zoomToggle(std::nullopt);
+
+    const auto parsed = parseOptionalFloat(arg);
+    if (!parsed)
+        return {.success = false, .error = "hyprscope: invalid toggle zoom factor"};
+
+    return zoomToggle(parsed);
 }
 
 static SDispatchResult dispatchZoomReset(const std::string& /*arg*/) {
@@ -175,47 +224,52 @@ static SDispatchResult dispatchToggleLock(const std::string& /*arg*/) {
     g_centerLockEnabled = !g_centerLockEnabled;
     if (g_pHyprRenderer) {
         for (const auto& m : State::monitorState()->monitors()) {
-            if (m)
+            if (!m)
+                continue;
+            if (m->m_cursorZoom->value() > ZOOM_EPSILON || m->m_cursorZoom->goal() > ZOOM_EPSILON)
                 g_pHyprRenderer->damageMonitor(m);
         }
     }
     return {};
 }
 
-static std::string extractLuaArg(lua_State* L) {
+static std::optional<float> extractLuaFloat(lua_State* L) {
     if (lua_gettop(L) < 1)
-        return {};
-    if (lua_isnumber(L, 1))
-        return std::to_string(lua_tonumber(L, 1));
+        return std::nullopt;
+    if (lua_isnumber(L, 1)) {
+        const float val = static_cast<float>(lua_tonumber(L, 1));
+        return std::isfinite(val) ? std::optional<float>{val} : std::nullopt;
+    }
     if (lua_isstring(L, 1)) {
         const char* s = lua_tostring(L, 1);
-        return s ? std::string{s} : std::string{};
+        return s ? parseOptionalFloat(s) : std::nullopt;
     }
-    return {};
+    return std::nullopt;
 }
 
 static int luaZoomIn(lua_State* L) {
-    dispatchZoomStep(extractLuaArg(L), 1);
+    zoomStep(extractLuaFloat(L), 1);
     return 0;
 }
 
 static int luaZoomOut(lua_State* L) {
-    dispatchZoomStep(extractLuaArg(L), -1);
+    zoomStep(extractLuaFloat(L), -1);
     return 0;
 }
 
 static int luaZoomSet(lua_State* L) {
-    dispatchZoomSet(extractLuaArg(L));
+    if (const auto val = extractLuaFloat(L))
+        zoomSet(*val);
     return 0;
 }
 
 static int luaZoomToggle(lua_State* L) {
-    dispatchZoomToggle(extractLuaArg(L));
+    zoomToggle(extractLuaFloat(L));
     return 0;
 }
 
 static int luaZoomReset(lua_State* /*L*/) {
-    dispatchZoomReset("");
+    resetAllMonitors();
     return 0;
 }
 
@@ -299,7 +353,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
 APICALL EXPORT void PLUGIN_EXIT() {
     for (const auto& m : State::monitorState()->monitors()) {
-        if (m && g_centerLockedMonitors.contains(m->m_id))
+        if (m && isCenterLocked(m->m_id))
             m->m_cursorZoom->setValueAndWarp(1.0F);
     }
 
