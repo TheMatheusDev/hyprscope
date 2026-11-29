@@ -33,6 +33,7 @@ inline SP<Config::Values::CFloatValue>       g_cfgStep;
 inline SP<Config::Values::CFloatValue>       g_cfgDefaultToggle;
 inline SP<Config::Values::CIntValue>         g_cfgStepCooldownMs;
 inline SP<Config::Values::CBoolValue>        g_cfgAnimate;
+inline SP<Config::Values::CBoolValue>        g_cfgConsumeScroll;
 
 inline std::vector<MONITORID>                g_centerLockedMonitors;
 inline std::unordered_map<MONITORID, float>  g_lastToggleZoom;
@@ -126,26 +127,27 @@ static std::optional<float> parseOptionalFloat(const std::string& arg) {
 }
 
 static SDispatchResult zoomStep(std::optional<float> deltaOpt, int direction) {
+    const bool passEvent  = !g_cfgConsumeScroll->value();
     const auto cooldownMs = g_cfgStepCooldownMs->value();
     const auto now        = std::chrono::steady_clock::now();
     if (cooldownMs > 0 && (now - g_lastStepTime) < std::chrono::milliseconds(cooldownMs))
-        return {};
+        return {.passEvent = passEvent, .error = {}};
     g_lastStepTime = now;
 
     const auto m = getTargetMonitor();
     if (!m)
-        return {.success = false, .error = "hyprscope: no monitor under pointer"};
+        return {.passEvent = passEvent, .success = false, .error = "hyprscope: no monitor under pointer"};
 
     float delta = g_cfgStep->value();
     if (deltaOpt) {
         if (*deltaOpt <= 0.0F || !std::isfinite(*deltaOpt))
-            return {.success = false, .error = "hyprscope: invalid zoom delta"};
+            return {.passEvent = passEvent, .success = false, .error = "hyprscope: invalid zoom delta"};
         delta = *deltaOpt;
     }
 
     const float next = m->m_cursorZoom->goal() + (direction * delta);
     applyMonitorZoom(m, next);
-    return {};
+    return {.passEvent = passEvent, .error = {}};
 }
 
 static SDispatchResult zoomSet(float target) {
@@ -247,14 +249,19 @@ static std::optional<float> extractLuaFloat(lua_State* L) {
     return std::nullopt;
 }
 
+static int pushLuaBindResult(lua_State* L, const SDispatchResult& res) {
+    lua_createtable(L, 0, 1);
+    lua_pushboolean(L, res.passEvent ? 1 : 0);
+    lua_setfield(L, -2, "pass_event");
+    return 1;
+}
+
 static int luaZoomIn(lua_State* L) {
-    zoomStep(extractLuaFloat(L), 1);
-    return 0;
+    return pushLuaBindResult(L, zoomStep(extractLuaFloat(L), 1));
 }
 
 static int luaZoomOut(lua_State* L) {
-    zoomStep(extractLuaFloat(L), -1);
-    return 0;
+    return pushLuaBindResult(L, zoomStep(extractLuaFloat(L), -1));
 }
 
 static int luaZoomSet(lua_State* L) {
@@ -309,6 +316,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_cfgStepCooldownMs = makeShared<Config::Values::CIntValue>("plugin:hyprscope:step_cooldown_ms", "minimum milliseconds between zoom step calls", 75,
                                                                 Config::Values::SIntValueOptions{.min = 0, .max = 5000});
     g_cfgAnimate        = makeShared<Config::Values::CBoolValue>("plugin:hyprscope:animate", "animate zoom transitions using zoomFactor curve", true);
+    g_cfgConsumeScroll  = makeShared<Config::Values::CBoolValue>("plugin:hyprscope:consume_scroll", "consume scroll events on hyprscope:in/out instead of passing them to apps", true);
 
     HyprlandAPI::addConfigValueV2(PHANDLE, g_cfgMinZoom);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_cfgMaxZoom);
@@ -316,6 +324,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addConfigValueV2(PHANDLE, g_cfgDefaultToggle);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_cfgStepCooldownMs);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_cfgAnimate);
+    HyprlandAPI::addConfigValueV2(PHANDLE, g_cfgConsumeScroll);
 
     // Ensure accidental restarts never stay zoomed in.
     g_centerLockedMonitors.clear();
