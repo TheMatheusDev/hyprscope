@@ -28,21 +28,24 @@ plugin {
         default_toggle_zoom = 2.0
         step_cooldown_ms = 75
         animate = true
+        consume_scroll = true
     }
 }
 ```
 
 ### `hyprland.lua`
+Set `binds = { scroll_event_delay = 0 }` in `hl.config` so Hyprland does not pass rapid scroll ticks (within its 300ms default delay) straight to apps, and `return` the result from `zoom_in`/`zoom_out` so `consume_scroll` controls `pass_event`.
+
 ```lua
 hl.plugin.load("/path/to/hyprscope/hyprscope.so")
 
 hl.bind("ALT + mouse:276",         function() if hl.plugin.hyprscope then hl.plugin.hyprscope.toggle(2.0) end end)
 hl.bind("SHIFT + ALT + mouse:276", function() if hl.plugin.hyprscope then hl.plugin.hyprscope.toggle(1.85) end end)
-hl.bind("ALT + mouse_down",        function() if hl.plugin.hyprscope then hl.plugin.hyprscope.zoom_out(1.5) end end)
-hl.bind("ALT + mouse_up",          function() if hl.plugin.hyprscope then hl.plugin.hyprscope.zoom_in(1.5) end end)
+hl.bind("ALT + mouse_down",        function() if hl.plugin.hyprscope then return hl.plugin.hyprscope.zoom_out(1.5) end end)
+hl.bind("ALT + mouse_up",          function() if hl.plugin.hyprscope then return hl.plugin.hyprscope.zoom_in(1.5) end end)
 hl.bind("CTRL + mouse:276",        function() if hl.plugin.hyprscope then hl.plugin.hyprscope.reset() end end)
-hl.bind("CTRL + mouse_down",       function() if hl.plugin.hyprscope then hl.plugin.hyprscope.zoom_out(1.5) end end)
-hl.bind("CTRL + mouse_up",         function() if hl.plugin.hyprscope then hl.plugin.hyprscope.zoom_in(1.5) end end)
+hl.bind("CTRL + mouse_down",       function() if hl.plugin.hyprscope then return hl.plugin.hyprscope.zoom_out(1.5) end end)
+hl.bind("CTRL + mouse_up",         function() if hl.plugin.hyprscope then return hl.plugin.hyprscope.zoom_in(1.5) end end)
 hl.bind("SUPER + Y",               function() if hl.plugin.hyprscope then hl.plugin.hyprscope.toggle_lock() end end)
 ```
 
