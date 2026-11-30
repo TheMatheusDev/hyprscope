@@ -9,6 +9,7 @@ Hyprland plugin for center-locked screen zoom with free pointer movement. Unlike
 - **Per-monitor toggle memory** — `toggle` remembers the last zoom level per monitor and resets all monitors to `1.0` when active.
 - **Safe lifecycle** — resets zoom to `1.0` on plugin load and unload.
 - **Scroll consumption toggle** — optionally blocks `mouse_up`/`mouse_down` zoom binds from leaking scroll events to games/apps (`consume_scroll`).
+- **Capture-excluded hardware zoom** — optional `exclude_from_capture` mode using DRM primary-plane crop so screen recorders (both KMS and PipeWire/Portal) capture the unzoomed screen.
 - **Dual API** — supports both `hyprland.conf` dispatchers (`hyprscope:*`) and `hyprland.lua` (`hl.plugin.hyprscope.*`).
 
 ## Installation
@@ -49,8 +50,17 @@ hyprctl reload
 | `step_cooldown_ms` | `int` | `75` | `0`–`5000` | Minimum milliseconds between `in`/`out` zoom steps |
 | `animate` | `bool` | `true` | — | Animate zoom transitions using Hyprland's `zoomFactor` curve |
 | `consume_scroll` | `bool` | `true` | — | Consume scroll events on `in`/`out` instead of passing them to apps |
+| `exclude_from_capture` | `bool` | `false` | — | Keep `mainFB`/`mirrorFB` unzoomed and crop via DRM primary plane so recorders do not capture zoom |
 
 > **Note on `consume_scroll`:** Hyprland's `binds:scroll_event_delay` defaults to `300` ms and forwards scroll ticks received within that window directly to the active app without invoking binds. Set `scroll_event_delay = 0` so `hyprscope` receives and consumes every tick (`step_cooldown_ms` handles zoom throttling).
+
+### How `exclude_from_capture` works (`false` vs `true`)
+
+- **`exclude_from_capture = false` (default):** Standard OpenGL zoom via `applyZoomTransform`. No GPU upscale limit is imposed, `cursor:zoom_disable_aa` applies normally, and the Aquamarine DRM hook remains completely inactive (unhooked). Screen recorders capture the zoomed output.
+- **`exclude_from_capture = true` (alternative mode):** OpenGL zoom is skipped so both `mainFB` (DRM scanout `FB_ID`) and `mirrorFB` (Wayland screencopy / PipeWire) remain 1:1 unzoomed. A lazy hook on Aquamarine's `CDRMAtomicRequest::planeProps` crops the DRM primary plane (`SRC_X`, `SRC_Y`, `SRC_W`, `SRC_H`) around the monitor center so the display controller scales the image on scanout.
+  - **Recorders covered:** Both KMS recorders (such as `gpu-screen-recorder -w DP-2` / `-w screen`) and Wayland/PipeWire recorders (`-w portal`, OBS, Discord, `wf-recorder`) capture without zoom, while your monitor displays the zoomed view.
+  - **GPU upscale limit:** DRM primary planes have a hardware/driver scaling ceiling (commonly 2x–4x). `hyprscope` probes the exact limit per plane and resolution using `DRM_MODE_ATOMIC_TEST_ONLY` (cached after first reach) and clamps the hardware crop cleanly instead of failing atomic commits.
+  - **Scaler & backend:** Hardware plane scaling typically uses the CRTC's bilinear scaler (ignoring OpenGL `zoom_disable_aa`) and requires the Atomic DRM backend. If the Aquamarine symbol is unavailable, `hyprscope` falls back to OpenGL zoom.
 
 ### `hyprland.conf`
 ```ini
@@ -67,6 +77,7 @@ plugin {
         step_cooldown_ms = 75
         animate = true
         consume_scroll = true
+        exclude_from_capture = false
     }
 }
 
@@ -94,8 +105,9 @@ hl.config({
             step                = 0.25,
             default_toggle_zoom = 2.0,
             step_cooldown_ms    = 75,
-            animate             = true,
-            consume_scroll      = true,
+            animate              = true,
+            consume_scroll       = true,
+            exclude_from_capture = false,
         },
     },
 })
